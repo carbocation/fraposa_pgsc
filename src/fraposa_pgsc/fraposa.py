@@ -17,6 +17,10 @@ from sklearn.utils.extmath import randomized_svd
 from typing import Union
 
 
+_DEFAULT_PROJECTION_MEMORY_MB = 64.0
+_ALIGNMENT_COPY_MEMORY_BYTES = 64 * 1024**2
+
+
 def create_logger(out_filepref='fraposa'):
     log = logging.getLogger()
     log.handlers = [] # Avoid duplicated logs in interactive modes
@@ -44,23 +48,21 @@ def svd_eigcov(XTX):
     return s, V
 
 
-def svd_online(U1, d1, V1, b, l=None):
+def _svd_online_from_projection(d1, V1, projection, residual_component, l=None):
     n, k = V1.shape
     if l is None:
         l = k
-    assert U1.shape[1] == k
     assert len(d1) == k
     assert(l <= k)
-    p = U1.shape[0]
-    b = b.reshape((p,1)) # Make sure the new sample is a column vec
-    projection = U1.T @ b
-    b_tilde = b - U1 @ projection
-    b_tilde = b_tilde / np.linalg.norm(b_tilde)
+    projection = np.asarray(projection).reshape(k)
 
-    R = np.zeros((k + 1, k + 1), dtype=np.result_type(d1, projection, b))
+    R = np.zeros(
+        (k + 1, k + 1),
+        dtype=np.result_type(d1, projection, residual_component),
+    )
     R[np.arange(k), np.arange(k)] = d1
-    R[:k, k] = projection[:, 0]
-    R[k, k] = (b_tilde.T @ b)[0, 0]
+    R[:k, k] = projection
+    R[k, k] = residual_component
     d2, R_Vt = np.linalg.svd(R, full_matrices=False)[1:]
     # TODO: Try using chomsky decomposition on R to speed up
     # Since R is triangular
@@ -71,6 +73,19 @@ def svd_online(U1, d1, V1, b, l=None):
     V2[:n] = V1 @ R_Vt[:l, :k].T
     V2[n] = R_Vt[:l, k]
     return d2, V2
+
+
+def svd_online(U1, d1, V1, b, l=None):
+    assert U1.shape[1] == V1.shape[1]
+    b = np.asarray(b).reshape(-1)
+    assert U1.shape[0] == len(b)
+
+    projection = U1.T @ b
+    residual = b - U1 @ projection
+    residual_component = np.dot(residual, b) / np.linalg.norm(residual)
+    return _svd_online_from_projection(
+        d1, V1, projection, residual_component, l
+    )
 
 
 def procrustes(Y_mat, X_mat, return_transformed=False):
@@ -248,6 +263,85 @@ def oadp(U, s, V, b, dim_ref=4, dim_stu=None, dim_online=None):
     return pcs_stu[:dim_ref]
 
 
+def _projection_block_size(
+    variant_count,
+    sample_count,
+    projection_memory_mb=_DEFAULT_PROJECTION_MEMORY_MB,
+):
+    if not np.isfinite(projection_memory_mb) or projection_memory_mb <= 0:
+        raise ValueError(
+            "projection_memory_mb must be a finite value greater than zero"
+        )
+    if sample_count == 0:
+        return 1
+
+    memory_bytes = int(projection_memory_mb * 1024**2)
+    bytes_per_sample = variant_count * (
+        np.dtype(np.float64).itemsize + np.dtype(np.bool_).itemsize
+    )
+    if bytes_per_sample == 0:
+        return sample_count
+    return max(1, min(sample_count, memory_bytes // bytes_per_sample))
+
+
+def _standardize_study_block(W, start, stop, X_mean, X_std, miss=3):
+    block = W[:, start:stop].astype(np.float64)
+    is_miss = block == miss
+    block -= np.asarray(X_mean).reshape((-1, 1))
+    block /= np.asarray(X_std).reshape((-1, 1))
+    block[is_miss] = 0
+    return block
+
+
+def _online_residual_components(U, gram, block, projections):
+    b_squared = np.einsum("ij,ij->j", block, block, optimize=True)
+    projection_squared = np.einsum(
+        "ij,ij->j", projections, projections, optimize=True
+    )
+    gram_projections = gram @ projections
+    residual_squared = (
+        b_squared
+        - 2 * projection_squared
+        + np.einsum(
+            "ij,ij->j", projections, gram_projections, optimize=True
+        )
+    )
+    residual_dot_b = b_squared - projection_squared
+
+    scale = np.maximum(b_squared, 1.0)
+    unstable = residual_squared <= np.finfo(np.float64).eps * 64 * scale
+    residual_components = np.empty(block.shape[1], dtype=np.float64)
+    stable = ~unstable
+    residual_components[stable] = (
+        residual_dot_b[stable] / np.sqrt(residual_squared[stable])
+    )
+
+    # The scalar formula avoids a variant-length residual for the normal case.
+    # Fall back to the direct calculation near zero to avoid cancellation.
+    for index in np.flatnonzero(unstable):
+        residual = block[:, index] - U @ projections[:, index]
+        residual_components[index] = (
+            np.dot(residual, block[:, index]) / np.linalg.norm(residual)
+        )
+    return residual_components
+
+
+def _oadp_from_projection(
+    s,
+    V,
+    projection,
+    residual_component,
+    pcs_ref,
+    dim_ref,
+    dim_stu,
+):
+    s_aug, V_aug = _svd_online_from_projection(
+        s, V, projection, residual_component
+    )
+    pcs_aug = V_aug[:, :dim_stu] * s_aug[:dim_stu]
+    return ref_aug_procrustes(pcs_ref, pcs_aug)[:dim_ref]
+
+
 def adp(XTX, X, w, pcs_ref, dim_stu=None):
     dim_ref = pcs_ref.shape[1]
     if dim_stu is None:
@@ -266,8 +360,8 @@ def adp(XTX, X, w, pcs_ref, dim_stu=None):
 
 def pca_stu(W, X_mean, X_std, method,
             U=None, s=None, V=None, XTX=None, X=None, pcs_ref=None,
-            dim_ref=None, dim_stu=None, dim_online=None):
-    p_ref = len(X_mean)
+            dim_ref=None, dim_stu=None, dim_online=None,
+            projection_memory_mb=_DEFAULT_PROJECTION_MEMORY_MB):
     p_stu, n_stu = W.shape
     pcs_stu = np.zeros((n_stu, dim_ref))
 
@@ -284,17 +378,68 @@ def pca_stu(W, X_mean, X_std, method,
     if reporting_chunk == 0:
         reporting_chunk = 1
 
-    for i in range(n_stu):
-        w = W[:,i].astype(np.float64).reshape((-1,1))
-        standardize(w, X_mean, X_std, miss=3)
+    block_size = _projection_block_size(
+        p_stu, n_stu, projection_memory_mb
+    )
+    next_report = reporting_chunk
+
+    if method in ['oadp', 'sp', 'ap']:
         if method == 'oadp':
-            pcs_stu[i,:] = oadp(U, s, V, w, dim_ref, dim_stu, dim_online)
-        if method =='sp' or method == 'ap':
-            pcs_stu[i,:] = w.T @ U[:,:dim_ref]
-        if method =='adp':
-            pcs_stu[i,:] = adp(XTX, X, w, pcs_ref, dim_stu=dim_stu)
-        if (i+1) % reporting_chunk == 0:
-            logging.info('Finished {} out of {} study samples.'.format(i+1, n_stu))
+            U_online = U[:, :dim_online]
+            s_online = s[:dim_online]
+            V_online = V[:, :dim_online]
+            gram = U_online.T @ U_online
+            # Rebuild from the same cached V and s values used by legacy OADP.
+            # The separately saved .pcs file is rounded independently.
+            pcs_ref = V_online[:, :dim_ref] * s_online[:dim_ref]
+        else:
+            U_projection = U[:, :dim_ref]
+
+        logging.info(
+            'Projection block size: %d samples (%.1f MiB memory target).',
+            block_size,
+            projection_memory_mb,
+        )
+        for start in range(0, n_stu, block_size):
+            stop = min(start + block_size, n_stu)
+            block = _standardize_study_block(
+                W, start, stop, X_mean, X_std
+            )
+            if method == 'oadp':
+                projections = U_online.T @ block
+                residual_components = _online_residual_components(
+                    U_online, gram, block, projections
+                )
+                for offset, sample_index in enumerate(range(start, stop)):
+                    pcs_stu[sample_index, :] = _oadp_from_projection(
+                        s_online,
+                        V_online,
+                        projections[:, offset],
+                        residual_components[offset],
+                        pcs_ref,
+                        dim_ref,
+                        dim_stu,
+                    )
+            else:
+                pcs_stu[start:stop, :] = block.T @ U_projection
+
+            while next_report <= stop:
+                logging.info(
+                    'Finished %d out of %d study samples.',
+                    next_report,
+                    n_stu,
+                )
+                next_report += reporting_chunk
+        if n_stu and next_report - reporting_chunk != n_stu:
+            logging.info('Finished %d out of %d study samples.', n_stu, n_stu)
+    else:
+        for i in range(n_stu):
+            w = W[:,i].astype(np.float64).reshape((-1,1))
+            standardize(w, X_mean, X_std, miss=3)
+            if method =='adp':
+                pcs_stu[i,:] = adp(XTX, X, w, pcs_ref, dim_stu=dim_stu)
+            if (i+1) % reporting_chunk == 0:
+                logging.info('Finished {} out of {} study samples.'.format(i+1, n_stu))
 
     del W
     return pcs_stu
@@ -316,7 +461,7 @@ def _write_pcs(df_pcs, df_fam, colnames, filepref, output_fmt, stage='REFERENCE'
 
 def _load_pcs_ref(ref_filepref):
     """Returns numpy array from pcs file that has row/column names"""
-    return pd.read_csv(ref_filepref + '.pcs', sep='\t', index_col=0).to_numpy()
+    return pd.read_csv(ref_filepref + '.pcs', sep='\t').iloc[:, 2:].to_numpy()
 
 
 def _load_mnsd(ref_filepref):
@@ -329,7 +474,8 @@ def _load_mnsd(ref_filepref):
 
 def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, method='oadp',
         dim_ref=4, dim_stu=None, dim_online=None, dim_rand=None, dim_spikes=None, dim_spikes_max=None,
-        ref_format='auto', stu_format='auto'):
+        ref_format='auto', stu_format='auto',
+        projection_memory_mb=_DEFAULT_PROJECTION_MEMORY_MB):
 
     create_logger(out_filepref)
     assert method in ['randoadp', 'oadp', 'ap', 'adp', 'sp']
@@ -518,7 +664,14 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
         logging.info(datetime.now())
         logging.info('Predicting study PC scores (method: ' + method + ')...')
         t0 = time.time()
-        pcs_stu = pca_stu(W, X_mean, X_std, method, **pca_stu_kwargs)
+        pcs_stu = pca_stu(
+            W,
+            X_mean,
+            X_std,
+            method,
+            projection_memory_mb=projection_memory_mb,
+            **pca_stu_kwargs,
+        )
         elapse_stu = time.time() - t0
 
         # Write output
@@ -543,15 +696,17 @@ def pred_popu_stu(ref_filepref, stu_filepref, n_neighbors=20, weights='uniform')
     popu_ref = popu_df.iloc[:,2:].to_numpy()
     n_stu, p = pcs_stu.shape
 
-    popu_list = np.sort(np.unique(popu_ref))
-    popu_dic = {popu_list[i] : i for i in range(len(popu_list))}
     knn = KNeighborsClassifier(n_neighbors=n_neighbors, weights=weights)
     knn.fit(pcs_ref, popu_ref)
-    popu_stu_pred = knn.predict(pcs_stu)
     popu_stu_proba_list = knn.predict_proba(pcs_stu)
-    popu_stu_proba = [popu_stu_proba_list[i, popu_dic[popu_stu_pred[i]]] for i in range(n_stu)]
+    prediction_indexes = np.argmax(popu_stu_proba_list, axis=1)
+    popu_stu_pred = knn.classes_[prediction_indexes]
+    popu_stu_proba = popu_stu_proba_list[
+        np.arange(n_stu), prediction_indexes
+    ].tolist()
     popu_stu_dist = knn.kneighbors(pcs_stu)[0][:,-1]
     popu_stu_dist = np.round(popu_stu_dist, 3)
+    popu_list = knn.classes_
     popuproba_df = pd.DataFrame({'popu':popu_stu_pred, 'proba':popu_stu_proba, 'dist':popu_stu_dist})
     popuproba_df = popuproba_df[['popu', 'proba', 'dist']]
     probalist_df = pd.DataFrame(popu_stu_proba_list)

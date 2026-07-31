@@ -9,7 +9,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from fraposa_pgsc.fraposa import bim_varlist, svd_online
+from fraposa_pgsc.fraposa import (
+    _load_pcs_ref,
+    _projection_block_size,
+    bim_varlist,
+    oadp,
+    pca_stu,
+    pred_popu_stu,
+    standardize,
+    svd_online,
+)
 from fraposa_pgsc.fraposa_runner import main
 
 
@@ -186,3 +195,150 @@ def test_core_import_does_not_eagerly_load_optional_features():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_projection_block_size_respects_memory_budget():
+    block_size = _projection_block_size(
+        variant_count=150_000,
+        sample_count=10_000,
+        projection_memory_mb=64,
+    )
+    bytes_per_sample = 150_000 * 9
+
+    assert block_size == 49
+    assert block_size * bytes_per_sample <= 64 * 1024**2
+    assert (block_size + 1) * bytes_per_sample > 64 * 1024**2
+
+    with pytest.raises(ValueError, match="greater than zero"):
+        _projection_block_size(150_000, 10_000, 0)
+
+
+def _legacy_pca_stu(W, mean, std, U, s, V, dim_ref, dim_stu, dim_online):
+    result = np.empty((W.shape[1], dim_ref))
+    for index in range(W.shape[1]):
+        sample = W[:, index].astype(np.float64).reshape((-1, 1))
+        standardize(sample, mean, std)
+        result[index] = oadp(
+            U, s, V, sample, dim_ref, dim_stu, dim_online
+        )
+    return result
+
+
+@pytest.mark.parametrize("projection_memory_mb", [0.0009, 64.0])
+def test_blocked_oadp_matches_per_sample_projection(projection_memory_mb):
+    rng = np.random.default_rng(20260731)
+    variant_count, ref_count, study_count = 48, 12, 7
+    dim_ref, dim_stu, dim_online = 2, 4, 6
+    U, _ = np.linalg.qr(rng.normal(size=(variant_count, dim_online)))
+    V, _ = np.linalg.qr(rng.normal(size=(ref_count, dim_online)))
+    s = np.linspace(12.0, 2.0, dim_online)
+    W = rng.integers(
+        0, 3, size=(variant_count, study_count), dtype=np.int8
+    )
+    W[0, 0] = 3
+    W[3, 4] = 3
+    mean = rng.uniform(0.5, 1.5, size=(variant_count, 1))
+    std = rng.uniform(0.5, 1.2, size=(variant_count, 1))
+    pcs_ref = V[:, :dim_ref] * s[:dim_ref]
+
+    expected = _legacy_pca_stu(
+        W, mean, std, U, s, V, dim_ref, dim_stu, dim_online
+    )
+    observed = pca_stu(
+        W,
+        mean,
+        std,
+        "oadp",
+        U=U,
+        s=s,
+        V=V,
+        pcs_ref=pcs_ref,
+        dim_ref=dim_ref,
+        dim_stu=dim_stu,
+        dim_online=dim_online,
+        projection_memory_mb=projection_memory_mb,
+    )
+
+    np.testing.assert_allclose(observed, expected, rtol=1e-10, atol=1e-10)
+
+
+def test_blocked_sp_matches_per_sample_projection():
+    rng = np.random.default_rng(19)
+    variant_count, study_count, dim_ref = 37, 9, 3
+    U = rng.normal(size=(variant_count, dim_ref))
+    W = rng.integers(
+        0, 3, size=(variant_count, study_count), dtype=np.int8
+    )
+    W[2, 5] = 3
+    mean = rng.uniform(0.5, 1.5, size=(variant_count, 1))
+    std = rng.uniform(0.5, 1.2, size=(variant_count, 1))
+    expected = np.empty((study_count, dim_ref))
+    for index in range(study_count):
+        sample = W[:, index].astype(np.float64).reshape((-1, 1))
+        standardize(sample, mean, std)
+        expected[index] = sample.T @ U
+
+    observed = pca_stu(
+        W,
+        mean,
+        std,
+        "sp",
+        U=U,
+        dim_ref=dim_ref,
+        projection_memory_mb=0.001,
+    )
+
+    np.testing.assert_allclose(observed, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_cached_reference_pcs_exclude_sample_ids(tmp_path):
+    prefix = tmp_path / "reference"
+    pd.DataFrame(
+        {
+            "FID": ["F1", "F2"],
+            "IID": ["I1", "I2"],
+            "PC1": [1.5, 2.5],
+            "PC2": [3.5, 4.5],
+        }
+    ).to_csv(f"{prefix}.pcs", sep="\t", index=False)
+
+    np.testing.assert_array_equal(
+        _load_pcs_ref(str(prefix)),
+        np.array([[1.5, 3.5], [2.5, 4.5]]),
+    )
+
+
+def test_population_prediction_reuses_probability_result(tmp_path):
+    ref_prefix = tmp_path / "reference"
+    study_prefix = tmp_path / "study"
+    pd.DataFrame(
+        [["R", "R1", 0.0, 0.0], ["R", "R2", 1.0, 1.0]]
+    ).to_csv(f"{ref_prefix}.pcs", sep="\t", header=False, index=False)
+    pd.DataFrame(
+        [["S", "S1", 0.8, 0.9], ["S", "S2", 0.1, 0.2]]
+    ).to_csv(f"{study_prefix}.pcs", sep="\t", header=False, index=False)
+    pd.DataFrame(
+        [["R", "R1", "A"], ["R", "R2", "B"]]
+    ).to_csv(f"{ref_prefix}.popu", sep="\t", header=False, index=False)
+
+    with patch("sklearn.neighbors.KNeighborsClassifier") as classifier:
+        instance = classifier.return_value
+        instance.classes_ = np.array(["A", "B"])
+        instance.predict_proba.return_value = np.array(
+            [[0.2, 0.8], [0.9, 0.1]]
+        )
+        instance.kneighbors.return_value = (
+            np.array([[0.1234], [0.5678]]),
+            np.array([[1], [0]]),
+        )
+
+        predicted, probabilities, distances = pred_popu_stu(
+            str(ref_prefix), str(study_prefix), n_neighbors=1
+        )
+
+    instance.predict.assert_not_called()
+    instance.predict_proba.assert_called_once()
+    instance.kneighbors.assert_called_once()
+    np.testing.assert_array_equal(predicted, np.array(["B", "A"]))
+    assert probabilities == [0.8, 0.9]
+    np.testing.assert_array_equal(distances, np.array([0.123, 0.568]))

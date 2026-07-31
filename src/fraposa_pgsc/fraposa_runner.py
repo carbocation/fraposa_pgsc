@@ -21,6 +21,8 @@ def main():
     parser.add_argument('--dim_rand', help='Number of reference PCs to calculate when using randomized online SVD')
     parser.add_argument('--dim_spikes', help='Number of PCs to adjust for shrinkage. Only needed for the ap method. If this argument is not set, dim_spikes_max will be used.')
     parser.add_argument('--dim_spikes_max', help='The maximal number of PCs to adjust for shrinkage. Only needed for the ap method. This argument will be ignored if dim_spikes is set. Default is 4*dim_ref.')
+    parser.add_argument('--projection-memory-mb', type=float, default=64.0,
+                        help='Working-memory target for temporary floating-point study projection blocks in MiB; this does not include the resident int8 genotype matrix. Default: 64.')
     parser.add_argument('--out', help='Prefix of output file(s). Default is stu_filepref')
     args=parser.parse_args()
 
@@ -74,7 +76,8 @@ def main():
     fp.pca(ref_filepref=ref_filepref, stu_filepref=stu_filepref, stu_filt_iid=stu_filt_iid, out_filepref=out_filepref,
            method=method, dim_ref=dim_ref, dim_stu=dim_stu, dim_online=dim_online, dim_rand=dim_rand,
            dim_spikes=dim_spikes, dim_spikes_max=dim_spikes_max,
-           ref_format=args.ref_format, stu_format=args.stu_format)
+           ref_format=args.ref_format, stu_format=args.stu_format,
+           projection_memory_mb=args.projection_memory_mb)
 
 
 if __name__ == '__main__':

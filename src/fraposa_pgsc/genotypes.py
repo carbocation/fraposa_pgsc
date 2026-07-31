@@ -343,12 +343,17 @@ def read_genotypes(
             reader.change_sample_subset(sample_indexes)
 
         output = np.empty((variant_count, sample_count), dtype=dtype)
+        read_directly = output.dtype == np.dtype(np.int8)
         for start in range(0, variant_count, _READ_BLOCK_SIZE):
             end = min(start + _READ_BLOCK_SIZE, variant_count)
-            block = np.empty((end - start, sample_count), dtype=np.int8)
+            if read_directly:
+                block = output[start:end, :]
+            else:
+                block = np.empty((end - start, sample_count), dtype=np.int8)
             reader.read_range(start, end, block, allele_idx=0)
             block[block == -9] = 3
-            output[start:end, :] = block
+            if not read_directly:
+                output[start:end, :] = block
 
     return output, variants, selected_samples
 
