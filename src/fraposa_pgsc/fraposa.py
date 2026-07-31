@@ -5,9 +5,9 @@
 import matplotlib
 import numpy as np
 import pandas as pd
-from pyplink import PyPlink
 from sklearn.neighbors import KNeighborsClassifier
 
+from fraposa_pgsc.genotypes import read_bed, read_genotypes
 from fraposa_pgsc.variants import MatchType, Variants
 
 matplotlib.use('Agg')
@@ -128,46 +128,6 @@ def procrustes_diffdim(Y_mat, X_mat, n_iter_max=10000, epsilon_min=1e-6, return_
             return R, rho, c, X_new
         else:
             return R, rho, c
-
-
-def read_bed(bed_filepref, dtype=np.int8, filt_iid=None):
-    pyp = PyPlink(bed_filepref)
-    bim = pyp.get_bim()
-    fam = pyp.get_fam()
-    p = len(bim)
-    n = len(fam)
-
-    if filt_iid:
-        fam_ids = list(zip(fam['fid'], fam['iid'])) # create tuples of ids from genotyping files
-        fam_mask = [x in filt_iid for x in fam_ids] # T/F overlap of genotype data and filter IDs (tuples)
-        n_matched = sum(fam_mask)
-        if n_matched == 0:
-            raise ValueError(f"ERROR: 0 / {len(filt_iid)} ids in filter list match the study dataset")
-        elif len(set(fam_ids)) != len(fam):
-            raise ValueError("Samples with duplicated FID + IID detected, please remove and retry")
-
-        bed = np.zeros(shape=(p, n_matched), dtype=dtype)
-        i_extract = [i for i,x in enumerate(fam_mask) if x is True] # idx to extract from genotype matrix
-        for (i, (snp, genotypes)) in enumerate(pyp):
-            bed[i,:] = genotypes[i_extract]
-        fam = fam.loc[fam_mask,:]
-        if n_matched < len(filt_iid):
-            logging.warning('Warning: only {} / {} ids in filter list match the study dataset'.format(n_matched,
-                                                                                                      len(filt_iid)))
-        else:
-            logging.info('Extracted {} samples from study genotyping data'.format(n_matched))
-    else:
-        bed = np.zeros(shape=(p, n), dtype=dtype)
-        for (i, (snp, genotypes)) in enumerate(pyp):
-            bed[i,:] = genotypes
-    pyp.close()
-    # for i in range(p):
-    #     for j in range(n):
-    #         bed[i,j] = 2 - bed[i,j]
-    # bed = 2 - bed
-    bed *= -1
-    bed += 2
-    return bed, bim, fam
 
 
 def bim_varlist(bim):
@@ -369,7 +329,8 @@ def _load_mnsd(ref_filepref):
 
 
 def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, method='oadp',
-        dim_ref=4, dim_stu=None, dim_online=None, dim_rand=None, dim_spikes=None, dim_spikes_max=None):
+        dim_ref=4, dim_stu=None, dim_online=None, dim_rand=None, dim_spikes=None, dim_spikes_max=None,
+        ref_format='auto', stu_format='auto'):
 
     create_logger(out_filepref)
     assert method in ['randoadp', 'oadp', 'ap', 'adp', 'sp']
@@ -424,7 +385,9 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
         except OSError:
             logging.info('REFERENCE PCA result is either nonexistent or incomplete.')
             logging.info('Calculating REFERENCE PCA....')
-            X, X_bim, X_fam = read_bed(ref_filepref, dtype=np.float32)
+            X, X_bim, X_fam = read_genotypes(
+                ref_filepref, file_format=ref_format, dtype=np.float32
+            )
             X_mean, X_std = standardize(X)
             if method == 'oadp':
                 s, V = eig_ref(X)[:2]
@@ -488,7 +451,9 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
         except OSError:
             logging.info('REFERENCE PCA result is either nonexistent or incomplete.')
             logging.info('Calculating REFERENCE PCA....')
-            X, X_bim, X_fam = read_bed(ref_filepref, dtype=np.float32)
+            X, X_bim, X_fam = read_genotypes(
+                ref_filepref, file_format=ref_format, dtype=np.float32
+            )
             X_mean, X_std = standardize(X)
             s, V = eig_ref(X)[:2]
             V = V[:, :dim_ref]
@@ -503,7 +468,9 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
     if method == 'adp':
         saved_filesuffs = ['_mnsd.dat', '_XTX.dat', '_Vs.dat']
         saved_allexist = all([os.path.isfile(ref_filepref+suff) for suff in saved_filesuffs])
-        X, X_bim, X_fam = read_bed(ref_filepref, dtype=np.float32)
+        X, X_bim, X_fam = read_genotypes(
+            ref_filepref, file_format=ref_format, dtype=np.float32
+        )
         try:
             logging.info('Attemping to load saved reference PCA result...')
             X_mean, X_std = _load_mnsd(ref_filepref)
@@ -528,7 +495,12 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
     if stu_filepref is not None:
         logging.info(datetime.now())
         logging.info('Loading study data...')
-        W, W_bim, W_fam = read_bed(stu_filepref, dtype=np.int8, filt_iid=stu_filt_iid)
+        W, W_bim, W_fam = read_genotypes(
+            stu_filepref,
+            file_format=stu_format,
+            dtype=np.int8,
+            filt_iid=stu_filt_iid,
+        )
 
         # check to see that the variants are compatible between reference and study
         try:

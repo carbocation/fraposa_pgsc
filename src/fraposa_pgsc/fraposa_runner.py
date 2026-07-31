@@ -9,8 +9,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('ref_filepref', help='Prefix of the binary PLINK file for the reference samples.')
     parser.add_argument('--stu_filepref', help='Prefix of the binary PLINK file for the study samples.')
-    parser.add_argument('--stu_filt_iid', help='File with list of FIDs and IIDs to extract from the study file (bim format)')
-    parser.add_argument('--method', help='The method for PCA prediction. oadp: most accurate. adp: accurate but slow. sp: fast but inaccurate. Default is odap.')
+    parser.add_argument('--ref-format', choices=['auto', 'bed', 'pgen'], default='auto',
+                        help='Reference genotype format. Default: auto.')
+    parser.add_argument('--stu-format', choices=['auto', 'bed', 'pgen'], default='auto',
+                        help='Study genotype format. Default: auto.')
+    parser.add_argument('--stu_filt_iid', help='Tab-delimited file with FID and IID columns to extract from the study file')
+    parser.add_argument('--method', help='The method for PCA prediction. oadp: most accurate. adp: accurate but slow. sp: fast but inaccurate. Default is oadp.')
     parser.add_argument('--dim_ref', help='Number of PCs you need.')
     parser.add_argument('--dim_stu', help='Number of PCs predicted for the study samples before doing the Procrustes transformation. Only needed for the oadp and adp methods. Default is 2*dim_ref.')
     parser.add_argument('--dim_online', help='Number of PCs to calculate in online SVD. Only needed for the oadp method. Default is 2*dim_stu')
@@ -69,7 +73,8 @@ def main():
 
     fp.pca(ref_filepref=ref_filepref, stu_filepref=stu_filepref, stu_filt_iid=stu_filt_iid, out_filepref=out_filepref,
            method=method, dim_ref=dim_ref, dim_stu=dim_stu, dim_online=dim_online, dim_rand=dim_rand,
-           dim_spikes=dim_spikes, dim_spikes_max=dim_spikes_max)
+           dim_spikes=dim_spikes, dim_spikes_max=dim_spikes_max,
+           ref_format=args.ref_format, stu_format=args.stu_format)
 
 
 if __name__ == '__main__':

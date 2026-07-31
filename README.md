@@ -14,14 +14,23 @@ for integration with the Polygenic Score (PGS) Catalog pipeline for calculating 
 # Software requirements
 
 - Python 3 (see [`pyproject.toml`](pyproject.toml) for package requirements)
-- PLINK ([v1.9](https://www.cog-genomics.org/plink/)) - only needed for data preparation
+- PLINK ([v1.9](https://www.cog-genomics.org/plink/)) or
+  [PLINK 2](https://www.cog-genomics.org/plink/2.0/) - only needed for data preparation
 
 # Inputs and Outputs
 
 ## Input files
 
-- Binary PLINK files for the reference set: `refpref_raw.{bed,bim,fam}`
-- Binary PLINK files for the study set: `stupref_raw.{bed,bim,fam}`
+- Binary PLINK 1 files for the reference and study sets:
+  `refpref_raw.{bed,bim,fam}` and `stupref_raw.{bed,bim,fam}`
+- Or binary PLINK 2 files:
+  `refpref_raw.{pgen,pvar,psam}` and `stupref_raw.{pgen,pvar,psam}`
+  - Zstandard-compressed `.pvar.zst` metadata is also supported.
+  - FRAPOSA reads biallelic hard calls. Multiallelic variants are rejected, and
+    dosages do not replace hard calls.
+  - Input format is detected from the fileset. If both PLINK 1 and PLINK 2
+    filesets share a prefix, select one explicitly with `--ref-format` and
+    `--stu-format`.
   - If no study set is given, FRAPOSA will only run PCA on the reference set and output the reference PC scores.
 - Reference population membership: `refpref_raw.popu`
   - Without this file, the study PC scores will still be computed, but you will not be able to predict the population memberships for the study samples.
@@ -48,7 +57,9 @@ for integration with the Polygenic Score (PGS) Catalog pipeline for calculating 
 
 ## Extract common variants
 
-The reference and study samples must have the same set of variants (i.e. the two `.bim` files must be identical).
+The reference and study samples must have the same set of variants, positions,
+alleles, and allele orientation. Internally, `.bim` A1/A2 is canonicalized to
+the same ALT/REF representation as `.pvar`.
 To extract the common variants between two datasets, you can use PLINK manually or use the included `commvar.sh` script:
 
 ```
@@ -69,10 +80,13 @@ batches. Then FRAPOSA can be run on each batch sequentially or (embarrassingly) 
 (1) only reading a subset of samples from the study `stupref.{bed,bim,fam}` files, or (2) splitting the inputs. 
 
 ### 1. Reading a subset of samples
-You can determine unique chunks of samples to be read into memory. A `{stupref}.fam` file can be split into sets of 1000 
-samples using the following command:
+You can determine unique chunks of samples to be read into memory. The filter
+must contain FID and IID as its first two tab-delimited columns. A
+`{stupref}.fam` file can be split into sets of 1000 samples using the following
+commands:
 ```
-cut -f2 -d ' ' {stupref}.fam | split -l 1000 -a 4 - split_ids_
+awk 'BEGIN {OFS="\t"} {print $1, $2}' {stupref}.fam |
+  split -l 1000 -a 4 - split_ids_
 ```
 This will yield a list of files `split_ids_*` that you can then run in series or in paraellel, for example:
 ```
@@ -108,12 +122,29 @@ To use FRAPOSA with the default settings, run
 ```
 fraposa --stu_filepref stupref refpref 
 ```
+The same command accepts PGEN prefixes without conversion:
+```
+fraposa --stu_filepref stupref_pgen refpref_pgen
+```
+Use explicit formats when a prefix has both file types:
+```
+fraposa --ref-format pgen --stu-format pgen \
+  --stu_filepref stupref refpref
+```
 This will produce `refpref.pcs`, which contains the IIDs and reference PC scores, and `stupref.pcs`, which contains 
 the IIDs and the study PC scores. Some intermediate files (`*.dat`) are produced to reduce the computation time for 
 projections (e.g. in paraellel) and checking that the variants match. The full set of options for the script are:
 ```
 $ fraposa -h
-usage: fraposa [-h] [--stu_filepref STU_FILEPREF] [--stu_filt_iid STU_FILT_IID] [--method METHOD] [--dim_ref DIM_REF] [--dim_stu DIM_STU] [--dim_online DIM_ONLINE] [--dim_rand DIM_RAND] [--dim_spikes DIM_SPIKES] [--dim_spikes_max DIM_SPIKES_MAX] [--out OUT] ref_filepref
+usage: fraposa [-h] [--stu_filepref STU_FILEPREF]
+               [--ref-format {auto,bed,pgen}]
+               [--stu-format {auto,bed,pgen}]
+               [--stu_filt_iid STU_FILT_IID] [--method METHOD]
+               [--dim_ref DIM_REF] [--dim_stu DIM_STU]
+               [--dim_online DIM_ONLINE] [--dim_rand DIM_RAND]
+               [--dim_spikes DIM_SPIKES]
+               [--dim_spikes_max DIM_SPIKES_MAX] [--out OUT]
+               ref_filepref
 
 positional arguments:
   ref_filepref          Prefix of the binary PLINK file for the reference samples.
@@ -122,9 +153,14 @@ options:
   -h, --help            show this help message and exit
   --stu_filepref STU_FILEPREF
                         Prefix of the binary PLINK file for the study samples.
+  --ref-format {auto,bed,pgen}
+                        Reference genotype format. Default: auto.
+  --stu-format {auto,bed,pgen}
+                        Study genotype format. Default: auto.
   --stu_filt_iid STU_FILT_IID
-                        File with list of IIDs to extract from the study file
-  --method METHOD       The method for PCA prediction. oadp: most accurate. adp: accurate but slow. sp: fast but inaccurate. Default is odap.
+                        Tab-delimited file with FID and IID columns to extract
+                        from the study file
+  --method METHOD       The method for PCA prediction. oadp: most accurate. adp: accurate but slow. sp: fast but inaccurate. Default is oadp.
   --dim_ref DIM_REF     Number of PCs you need.
   --dim_stu DIM_STU     Number of PCs predicted for the study samples before doing the Procrustes transformation. Only needed for the oadp and adp methods. Default is 2*dim_ref.
   --dim_online DIM_ONLINE
