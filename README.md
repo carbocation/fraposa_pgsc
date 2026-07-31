@@ -55,12 +55,19 @@ for integration with the Polygenic Score (PGS) Catalog pipeline for calculating 
 > [!TIP]
 > The preprocessing and analysis steps described below are automated by the [PGS Catalog Calculator](https://github.com/PGScatalog/pgsc_calc)
 
-## Extract common variants
+## Align variants
 
-The reference and study samples must have the same set of variants, positions,
-alleles, and allele orientation. Internally, `.bim` A1/A2 is canonicalized to
-the same ALT/REF representation as `.pvar`.
-To extract the common variants between two datasets, you can use PLINK manually or use the included `commvar.sh` script:
+Reference and study variants are matched by chromosome, position, alleles, and
+allele orientation. Internally, `.bim` A1/A2 is canonicalized to the same
+ALT/REF representation as `.pvar`. The study may contain only a subset of the
+reference variants: FRAPOSA aligns matching rows to reference order, inserts
+absent reference variants with missing genotype `3`, and ignores study-only
+variants. Existing reference-based standardization then converts each inserted
+row to zero. Variants with a different allele orientation are not considered a
+match.
+
+Pre-intersecting the datasets is therefore optional, but can reduce input size.
+To extract common variants with PLINK, use it manually or run `commvar.sh`:
 
 ```
 ./commvar.sh refpref_raw stupref_raw refpref stupref
@@ -75,7 +82,18 @@ and then output the intersected datasets in `refpref.{bed,bim,fam}` and `stupref
 
 ## Split study samples
 
-FRAPOSA loads all the study samples into memory. If the study set is too large, its samples can be split into smaller 
+FRAPOSA loads the entire selected study genotype matrix into memory as `int8`.
+At 115,257 variants, the matrix alone requires approximately:
+
+- 1.07 GiB for 10,000 samples.
+- 57.5 GiB for 535,662 samples.
+
+These figures exclude metadata, reference arrays, temporary read buffers, and
+projection working memory. When variants require reordering or missing-marker
+insertion, alignment allocates a reference-sized `int8` matrix before the
+original study matrix is released, so both can be resident briefly. Alignment
+copies rows through an additional temporary buffer capped at approximately 64
+MiB. If the study set is too large, its samples can be split into smaller
 batches. Then FRAPOSA can be run on each batch sequentially or (embarrassingly) parallelly. This can be done by either
 (1) only reading a subset of samples from the study `stupref.{bed,bim,fam}` files, or (2) splitting the inputs. 
 
@@ -96,7 +114,8 @@ for x in split_ids_*; do
   fraposa {refpref} --stu_filepref {stupref} --stu_filt_iid $x --out $x
 done
 ```
-This has the benefit of keeping space low - it's better to have pr
+This avoids writing separate genotype files while keeping each worker's
+resident genotype matrix bounded by the selected sample count.
 
 ### 2. Splitting input files
 Just as for extracting the common variants, you can split the study samples manually using PLINK or run the included 
@@ -131,6 +150,14 @@ Use explicit formats when a prefix has both file types:
 fraposa --ref-format pgen --stu-format pgen \
   --stu_filepref stupref refpref
 ```
+Study projection uses memory-bounded temporary floating-point blocks. The
+default working-memory target is 64 MiB and can be adjusted when a worker has
+more or less memory available:
+```
+fraposa --projection-memory-mb 64 --stu_filepref stupref refpref
+```
+This option does not bound the resident `int8` genotype matrix described above;
+it controls only the additional temporary block used during projection.
 This will produce `refpref.pcs`, which contains the IIDs and reference PC scores, and `stupref.pcs`, which contains 
 the IIDs and the study PC scores. Some intermediate files (`*.dat`) are produced to reduce the computation time for 
 projections (e.g. in paraellel) and checking that the variants match. The full set of options for the script are:
@@ -143,7 +170,8 @@ usage: fraposa [-h] [--stu_filepref STU_FILEPREF]
                [--dim_ref DIM_REF] [--dim_stu DIM_STU]
                [--dim_online DIM_ONLINE] [--dim_rand DIM_RAND]
                [--dim_spikes DIM_SPIKES]
-               [--dim_spikes_max DIM_SPIKES_MAX] [--out OUT]
+               [--dim_spikes_max DIM_SPIKES_MAX]
+               [--projection-memory-mb PROJECTION_MEMORY_MB] [--out OUT]
                ref_filepref
 
 positional arguments:
@@ -170,6 +198,8 @@ options:
                         Number of PCs to adjust for shrinkage. Only needed for the ap method. If this argument is not set, dim_spikes_max will be used.
   --dim_spikes_max DIM_SPIKES_MAX
                         The maximal number of PCs to adjust for shrinkage. Only needed for the ap method. This argument will be ignored if dim_spikes is set. Default is 4*dim_ref.
+  --projection-memory-mb PROJECTION_MEMORY_MB
+                        Working-memory target for temporary floating-point study projection blocks in MiB; this does not include the resident int8 genotype matrix. Default: 64.
   --out OUT             Prefix of output file(s). Default is stu_filepref
 
 ```

@@ -151,7 +151,7 @@ def bim_varlist(bim):
 
 def compare_variants(ref_variants: Union[pd.DataFrame, list[str]],
                      study_variants: Union[pd.DataFrame, list[str]]) -> Variants:
-    """Function to ensure that the variants are consistently ordered across files"""
+    """Build a reference-to-study variant mapping for genotype alignment."""
     ref_vars: list[str]
     stu_vars: list[str]
     match (ref_variants, study_variants):
@@ -164,45 +164,91 @@ def compare_variants(ref_variants: Union[pd.DataFrame, list[str]],
         case _:
             raise TypeError(f"Invalid variant types: {type(ref_variants)} and {type(study_variants)}")
 
-    match_type: MatchType = check_varlist(ref_vars, stu_vars)
-    ref_indexed: dict[str: int] = {variant: index for index, variant in enumerate(ref_vars)}
-    stu_indexed: list[int] = [ref_indexed[variant] for variant in stu_vars]
+    match_type = check_varlist(ref_vars, stu_vars)
     ordered_stu_vars: list[str]
+    study_indexes: list[int]
 
     match match_type:
-        case MatchType.DIFFERENT_SIZE:
-            logging.critical(
-                f"ABORT: Different number of variants between reference ({len(ref_vars)}) and study ({len(stu_vars)}) datasets.")
-            sys.exit(1)
-        case MatchType.DIFFERENT_ID:
-            logging.critical("ABORT: Variants do not match across bim files (comp keys: {'chrom', 'pos', 'a1', 'a2'})")
-            sys.exit(1)
         case MatchType.ORDERED:
             logging.info("Variants match across reference and study datasets")
             ordered_stu_vars = ref_vars
-        case MatchType.DIFFERENT_ORDER:
-            logging.warning("Re-ordering study variants")
-            ordered_stu_vars = sorted(stu_vars, key=ref_indexed.get)
+            study_indexes = []
+        case MatchType.DIFFERENT_ORDER | MatchType.PARTIAL_OVERLAP:
+            if len(set(ref_vars)) != len(ref_vars):
+                raise ValueError(
+                    "Reference variants contain duplicated comparison keys"
+                )
+            if len(set(stu_vars)) != len(stu_vars):
+                raise ValueError(
+                    "Study variants contain duplicated comparison keys"
+                )
+            study_indexed = {
+                variant: index for index, variant in enumerate(stu_vars)
+            }
+            ordered_stu_vars = ref_vars
+            study_indexes = [
+                study_indexed.get(variant, -1) for variant in ref_vars
+            ]
+            missing_count = sum(index < 0 for index in study_indexes)
+            matched_count = len(ref_vars) - missing_count
+            extra_count = len(stu_vars) - matched_count
+            if match_type == MatchType.DIFFERENT_ORDER:
+                logging.warning("Re-ordering study variants")
+            else:
+                logging.warning(
+                    "Aligning study variants: matched %d / %d reference "
+                    "variants; filling %d absent variants with missing "
+                    "genotypes; ignoring %d study-only variants",
+                    matched_count,
+                    len(ref_vars),
+                    missing_count,
+                    extra_count,
+                )
         case _:
             raise TypeError(f"Invalid match type {match_type}")
 
     return Variants(reference_variants=ref_vars,
                     study_variants=ordered_stu_vars,
                     match_type=match_type,
-                    study_indexes=stu_indexed)
+                    study_indexes=study_indexes)
 
 
 def check_varlist(ref_vl: list[str], stu_vl: list[str]) -> MatchType:
-    if len(ref_vl) != len(stu_vl):
-        return MatchType.DIFFERENT_SIZE
+    if ref_vl == stu_vl:
+        return MatchType.ORDERED
+    if len(ref_vl) == len(stu_vl) and set(ref_vl) == set(stu_vl):
+        return MatchType.DIFFERENT_ORDER
+    return MatchType.PARTIAL_OVERLAP
 
-    if ref_vl != stu_vl:
-        if set(ref_vl).difference(set(stu_vl)):
-            return MatchType.DIFFERENT_ID
-        else:
-            return MatchType.DIFFERENT_ORDER
 
-    return MatchType.ORDERED
+def align_study_genotypes(W, variants: Variants, miss=3):
+    """Return study genotypes in reference order, filling absent rows."""
+    if variants.match_type == MatchType.ORDERED:
+        return W
+
+    study_indexes = np.asarray(variants.study_indexes, dtype=np.int64)
+    aligned = np.full(
+        (len(variants.reference_variants), W.shape[1]),
+        miss,
+        dtype=W.dtype,
+    )
+    matched = study_indexes >= 0
+    reference_rows = np.flatnonzero(matched)
+    source_rows = study_indexes[matched]
+    bytes_per_row = W.shape[1] * W.dtype.itemsize
+    rows_per_block = max(
+        1,
+        min(
+            len(reference_rows),
+            _ALIGNMENT_COPY_MEMORY_BYTES // max(bytes_per_row, 1),
+        ),
+    )
+    for start in range(0, len(reference_rows), rows_per_block):
+        stop = min(start + rows_per_block, len(reference_rows))
+        aligned[reference_rows[start:stop], :] = W[
+            source_rows[start:stop], :
+        ]
+    return aligned
 
 
 def save_vars_bim(bim, loc_output):
@@ -656,10 +702,11 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
             stu_vars = bim_varlist(W_bim)
             variants: Variants = compare_variants(ref_variants=ref_vars, study_variants=stu_vars)
 
-        if variants.match_type == MatchType.DIFFERENT_ORDER:
-            logging.info("Re-indexing variants and genotypes because study variant order was different to reference")
-            W = W[variants.study_indexes, :]
-            W_bim = W_bim.reindex(variants.study_variants)
+        if variants.match_type != MatchType.ORDERED:
+            logging.info(
+                "Aligning study genotypes to reference variant order"
+            )
+            W = align_study_genotypes(W, variants)
 
         logging.info(datetime.now())
         logging.info('Predicting study PC scores (method: ' + method + ')...')

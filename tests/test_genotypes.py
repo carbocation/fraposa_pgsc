@@ -317,3 +317,95 @@ def test_oadp_is_numerically_equivalent_for_bed_and_pgen(tmp_path):
     np.testing.assert_allclose(
         bed_stu_pcs, _align_pc_signs(bed_stu_pcs, pgen_stu_pcs), atol=1e-4
     )
+
+
+@pytest.mark.parametrize("file_format", ["bed", "pgen"])
+def test_projection_fills_missing_reference_variants(tmp_path, file_format):
+    rng = np.random.default_rng(20260731)
+    ref_genotypes = rng.integers(0, 3, size=(20, 10), dtype=np.int8)
+    complete_study = rng.integers(0, 3, size=(20, 4), dtype=np.int8)
+    variants = [
+        (1, f"rs{index}", 0, 1000 + index, "C", "A")
+        for index in range(20)
+    ]
+    ref_samples = [("REF", f"R{index}") for index in range(10)]
+    study_samples = [("STU", f"S{index}") for index in range(4)]
+    absent_indexes = {3, 7}
+    complete_study[list(absent_indexes), :] = 3
+
+    # Present reference variants are deliberately reversed and followed by a
+    # study-only variant to exercise ordering, missing rows, and extra rows.
+    present_indexes = [
+        index for index in reversed(range(20)) if index not in absent_indexes
+    ]
+    partial_variants = [variants[index] for index in present_indexes]
+    partial_variants.append((2, "study-only", 0, 9000, "G", "T"))
+    partial_genotypes = complete_study[present_indexes, :]
+    partial_genotypes = np.vstack(
+        (
+            partial_genotypes,
+            rng.integers(0, 3, size=(1, 4), dtype=np.int8),
+        )
+    )
+
+    ref_prefix = tmp_path / f"{file_format}_ref"
+    complete_prefix = tmp_path / f"{file_format}_complete"
+    partial_prefix = tmp_path / f"{file_format}_partial"
+    _write_fileset(
+        ref_prefix,
+        file_format,
+        ref_genotypes,
+        variants=variants,
+        samples=ref_samples,
+    )
+    _write_fileset(
+        complete_prefix,
+        file_format,
+        complete_study,
+        variants=variants,
+        samples=study_samples,
+    )
+    _write_fileset(
+        partial_prefix,
+        file_format,
+        partial_genotypes,
+        variants=partial_variants,
+        samples=study_samples,
+    )
+
+    common = {
+        "method": "oadp",
+        "dim_ref": 2,
+        "dim_stu": 4,
+        "dim_online": 6,
+        "dim_rand": 12,
+        "ref_format": file_format,
+        "stu_format": file_format,
+    }
+    complete_output = tmp_path / f"{file_format}_complete_projection"
+    partial_output = tmp_path / f"{file_format}_partial_projection"
+    pca(
+        str(ref_prefix),
+        out_filepref=str(tmp_path / f"{file_format}_reference_build"),
+        **common,
+    )
+    pca(
+        str(ref_prefix),
+        str(complete_prefix),
+        out_filepref=str(complete_output),
+        **common,
+    )
+    pca(
+        str(ref_prefix),
+        str(partial_prefix),
+        out_filepref=str(partial_output),
+        **common,
+    )
+
+    complete_pcs = pd.read_csv(
+        f"{complete_output}.pcs", sep="\t"
+    ).iloc[:, 2:].to_numpy()
+    partial_pcs = pd.read_csv(
+        f"{partial_output}.pcs", sep="\t"
+    ).iloc[:, 2:].to_numpy()
+    np.testing.assert_array_equal(partial_pcs, complete_pcs)

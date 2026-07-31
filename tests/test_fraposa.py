@@ -12,7 +12,9 @@ import pytest
 from fraposa_pgsc.fraposa import (
     _load_pcs_ref,
     _projection_block_size,
+    align_study_genotypes,
     bim_varlist,
+    compare_variants,
     oadp,
     pca_stu,
     pred_popu_stu,
@@ -20,6 +22,7 @@ from fraposa_pgsc.fraposa import (
     svd_online,
 )
 from fraposa_pgsc.fraposa_runner import main
+from fraposa_pgsc.variants import MatchType
 
 
 @pytest.fixture(scope="session")
@@ -289,6 +292,55 @@ def test_blocked_sp_matches_per_sample_projection():
     )
 
     np.testing.assert_allclose(observed, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_compare_variants_avoids_indexes_when_already_ordered():
+    variants = ["1:1:A:C", "1:2:G:T", "1:3:C:G"]
+
+    compared = compare_variants(variants, variants.copy())
+
+    assert compared.match_type == MatchType.ORDERED
+    assert compared.study_indexes == []
+    assert "already ordered" in repr(compared)
+
+
+def test_compare_variants_builds_correct_reordering_indexes():
+    reference = ["1:1:A:C", "1:2:G:T", "1:3:C:G"]
+    study = ["1:3:C:G", "1:1:A:C", "1:2:G:T"]
+
+    compared = compare_variants(reference, study)
+
+    assert compared.match_type == MatchType.DIFFERENT_ORDER
+    assert compared.study_indexes == [1, 2, 0]
+    assert [study[index] for index in compared.study_indexes] == reference
+
+
+def test_missing_reference_variants_are_filled_and_standardized_to_zero():
+    reference = ["1:1:A:C", "1:2:G:T", "1:3:C:G", "1:4:T:A"]
+    study = ["1:3:C:G", "1:1:A:C", "1:99:A:G"]
+    study_genotypes = np.array(
+        [[0, 1], [2, 0], [1, 2]],
+        dtype=np.int8,
+    )
+
+    compared = compare_variants(reference, study)
+    aligned = align_study_genotypes(study_genotypes, compared)
+
+    assert compared.match_type == MatchType.PARTIAL_OVERLAP
+    assert compared.study_indexes == [1, -1, 0, -1]
+    np.testing.assert_array_equal(
+        aligned,
+        np.array(
+            [[2, 0], [3, 3], [0, 1], [3, 3]],
+            dtype=np.int8,
+        ),
+    )
+
+    standardized = aligned.astype(np.float64)
+    mean = np.array([[1.0], [0.5], [1.5], [0.25]])
+    std = np.array([[0.5], [0.25], [0.75], [1.0]])
+    standardize(standardized, mean, std)
+    np.testing.assert_array_equal(standardized[[1, 3], :], 0)
 
 
 def test_cached_reference_pcs_exclude_sample_ids(tmp_path):
