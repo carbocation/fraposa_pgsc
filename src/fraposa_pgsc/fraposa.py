@@ -2,18 +2,12 @@
 ## Original Author: David (Daiwei) Zhang
 ## Modifications: Samuel Lambert
 
-import matplotlib
 import numpy as np
 import pandas as pd
-from sklearn.neighbors import KNeighborsClassifier
 
 from fraposa_pgsc.genotypes import read_bed, read_genotypes
 from fraposa_pgsc.variants import MatchType, Variants
 
-matplotlib.use('Agg')
-import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
-from matplotlib.lines import Line2D
 import os.path
 import time
 from datetime import datetime
@@ -59,21 +53,23 @@ def svd_online(U1, d1, V1, b, l=None):
     assert(l <= k)
     p = U1.shape[0]
     b = b.reshape((p,1)) # Make sure the new sample is a column vec
-    b_tilde = b - U1 @ (U1.T @ b)
-    b_tilde = b_tilde / np.sqrt(sum(np.square(b_tilde)))
-    R = np.concatenate((np.diag(d1), U1.transpose() @ b), axis = 1)
-    R_tail = np.concatenate((np.zeros((1,k)), b_tilde.transpose() @ b), axis = 1)
-    R = np.concatenate((R, R_tail), axis = 0)
+    projection = U1.T @ b
+    b_tilde = b - U1 @ projection
+    b_tilde = b_tilde / np.linalg.norm(b_tilde)
+
+    R = np.zeros((k + 1, k + 1), dtype=np.result_type(d1, projection, b))
+    R[np.arange(k), np.arange(k)] = d1
+    R[:k, k] = projection[:, 0]
+    R[k, k] = (b_tilde.T @ b)[0, 0]
     d2, R_Vt = np.linalg.svd(R, full_matrices=False)[1:]
     # TODO: Try using chomsky decomposition on R to speed up
     # Since R is triangular
     # Eigencomposition's runtime is the same as svd's
     # d2, R_V = svd_eigcov(R.T @ R)
     # R_Vt = R_V.T
-    V_new = np.zeros((k+1, n+1))
-    V_new[:k, :n] = V1.transpose()
-    V_new[k, n] = 1
-    V2 = (R_Vt @ V_new).transpose()[:,:l]
+    V2 = np.empty((n + 1, l), dtype=np.result_type(V1, R_Vt))
+    V2[:n] = V1 @ R_Vt[:l, :k].T
+    V2[n] = R_Vt[:l, k]
     return d2, V2
 
 
@@ -132,7 +128,10 @@ def procrustes_diffdim(Y_mat, X_mat, n_iter_max=10000, epsilon_min=1e-6, return_
 
 def bim_varlist(bim):
     compcols = ['chrom', 'pos', 'a1', 'a2']
-    return [':'.join(map(str, row) )for i, row in bim[compcols].iterrows()]
+    return [
+        ':'.join(map(str, row))
+        for row in bim[compcols].itertuples(index=False, name=None)
+    ]
 
 
 def compare_variants(ref_variants: Union[pd.DataFrame, list[str]],
@@ -532,6 +531,8 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
 
 
 def pred_popu_stu(ref_filepref, stu_filepref, n_neighbors=20, weights='uniform'):
+    from sklearn.neighbors import KNeighborsClassifier
+
     # ToDo - test implementation
     # load reference and study pc scores and population
     ref_df = pd.read_table(ref_filepref+'.pcs', header=None)
@@ -562,6 +563,13 @@ def pred_popu_stu(ref_filepref, stu_filepref, n_neighbors=20, weights='uniform')
 
 
 def plot_pcs(ref_filepref, stu_filepref):
+    import matplotlib
+
+    matplotlib.use('Agg')
+    import matplotlib.patches as mpatches
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+
     # ToDo - test implementation
     pcs_ref = np.loadtxt(ref_filepref+'.pcs', dtype=str)[:,2:].astype(float)
     pcs_stu = np.loadtxt(stu_filepref+'.pcs', dtype=str)[:,2:].astype(float)

@@ -1,11 +1,15 @@
 import csv
 import os
 import shutil
+import subprocess
+import sys
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 import pytest
 
+from fraposa_pgsc.fraposa import bim_varlist, svd_online
 from fraposa_pgsc.fraposa_runner import main
 
 
@@ -108,3 +112,77 @@ def _expected_outputs(ref_data, stu_prefix="example_comm"):
 def _output_exists(ref_data, stu_prefix="example_comm"):
     fns = _expected_outputs(ref_data, stu_prefix)
     return all([x.exists() for x in fns])
+
+
+def _svd_online_reference(U1, d1, V1, b, l):
+    """Original implementation retained as a numerical regression oracle."""
+    n, k = V1.shape
+    p = U1.shape[0]
+    b = b.reshape((p, 1))
+    b_tilde = b - U1 @ (U1.T @ b)
+    b_tilde = b_tilde / np.sqrt(sum(np.square(b_tilde)))
+    R = np.concatenate((np.diag(d1), U1.T @ b), axis=1)
+    R_tail = np.concatenate(
+        (np.zeros((1, k)), b_tilde.T @ b),
+        axis=1,
+    )
+    R = np.concatenate((R, R_tail), axis=0)
+    d2, R_Vt = np.linalg.svd(R, full_matrices=False)[1:]
+    V_new = np.zeros((k + 1, n + 1))
+    V_new[:k, :n] = V1.T
+    V_new[k, n] = 1
+    V2 = (R_Vt @ V_new).T[:, :l]
+    return d2, V2
+
+
+def test_svd_online_matches_original_implementation():
+    rng = np.random.default_rng(20260731)
+    p, n, k, l = 32, 12, 6, 4
+    U, _ = np.linalg.qr(rng.normal(size=(p, k)))
+    V, _ = np.linalg.qr(rng.normal(size=(n, k)))
+    singular_values = np.linspace(12.0, 2.0, k)
+    sample = rng.normal(size=p)
+
+    expected_s, expected_V = _svd_online_reference(
+        U, singular_values, V, sample, l
+    )
+    observed_s, observed_V = svd_online(U, singular_values, V, sample, l)
+
+    for column in range(l):
+        if np.dot(expected_V[:, column], observed_V[:, column]) < 0:
+            observed_V[:, column] *= -1
+    np.testing.assert_allclose(observed_s, expected_s, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(observed_V, expected_V, rtol=1e-12, atol=1e-12)
+
+
+def test_bim_varlist_preserves_variant_format():
+    bim = pd.DataFrame(
+        {
+            "chrom": [1, "X"],
+            "pos": [101, 202],
+            "a1": ["A", "G"],
+            "a2": ["C", "T"],
+        },
+        index=["rs1", "rs2"],
+    )
+
+    assert bim_varlist(bim) == ["1:101:A:C", "X:202:G:T"]
+
+
+def test_core_import_does_not_eagerly_load_optional_features():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys; import fraposa_pgsc.fraposa; "
+                "assert 'matplotlib.pyplot' not in sys.modules; "
+                "assert 'sklearn.neighbors' not in sys.modules"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stderr
