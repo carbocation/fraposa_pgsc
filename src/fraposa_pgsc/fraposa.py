@@ -521,7 +521,13 @@ def _load_mnsd(ref_filepref):
 def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, method='oadp',
         dim_ref=4, dim_stu=None, dim_online=None, dim_rand=None, dim_spikes=None, dim_spikes_max=None,
         ref_format='auto', stu_format='auto',
+        stu_dosage: bool = False,
         projection_memory_mb=_DEFAULT_PROJECTION_MEMORY_MB):
+
+    if stu_dosage and stu_filepref is None:
+        raise ValueError("stu_dosage requires a study dataset")
+    if stu_dosage and method != 'oadp':
+        raise ValueError("stu_dosage is only supported with method='oadp'")
 
     create_logger(out_filepref)
     assert method in ['randoadp', 'oadp', 'ap', 'adp', 'sp']
@@ -686,11 +692,18 @@ def pca(ref_filepref, stu_filepref=None, stu_filt_iid=None, out_filepref=None, m
     if stu_filepref is not None:
         logging.info(datetime.now())
         logging.info('Loading study data...')
+        if stu_dosage:
+            logging.info(
+                'Study genotype values: PGEN dosages with hard-call fallback'
+            )
+        else:
+            logging.info('Study genotype values: hard calls')
         W, W_bim, W_fam = read_genotypes(
             stu_filepref,
             file_format=stu_format,
-            dtype=np.int8,
+            dtype=np.float32 if stu_dosage else np.int8,
             filt_iid=stu_filt_iid,
+            dosage=stu_dosage,
         )
 
         # check to see that the variants are compatible between reference and study

@@ -26,8 +26,10 @@ for integration with the Polygenic Score (PGS) Catalog pipeline for calculating 
 - Or binary PLINK 2 files:
   `refpref_raw.{pgen,pvar,psam}` and `stupref_raw.{pgen,pvar,psam}`
   - Zstandard-compressed `.pvar.zst` metadata is also supported.
-  - FRAPOSA reads biallelic hard calls. Multiallelic variants are rejected, and
-    dosages do not replace hard calls.
+  - FRAPOSA reads biallelic hard calls by default. For OADP study projection,
+    `--stu-dosage` uses PGEN dosages where present and falls back to hard calls
+    where dosages are absent. Reference PCA always uses hard calls.
+    Multiallelic variants are rejected.
   - Input format is detected from the fileset. If both PLINK 1 and PLINK 2
     filesets share a prefix, select one explicitly with `--ref-format` and
     `--stu-format`.
@@ -82,19 +84,21 @@ and then output the intersected datasets in `refpref.{bed,bim,fam}` and `stupref
 
 ## Split study samples
 
-FRAPOSA loads the entire selected study genotype matrix into memory as `int8`.
-At 115,257 variants, the matrix alone requires approximately:
+FRAPOSA loads the entire selected study matrix into memory. Hard-call mode uses
+`int8`; dosage mode uses `float32` and therefore requires four times as much
+resident matrix memory. At 115,257 variants, the matrix alone requires
+approximately:
 
-- 1.07 GiB for 10,000 samples.
-- 57.5 GiB for 535,662 samples.
+- Hard calls: 1.07 GiB for 10,000 samples or 57.5 GiB for 535,662 samples.
+- Dosages: 4.29 GiB for 10,000 samples or 230 GiB for 535,662 samples.
 
 These figures exclude metadata, reference arrays, temporary read buffers, and
 projection working memory. When variants require reordering or missing-marker
-insertion, alignment allocates a reference-sized `int8` matrix before the
-original study matrix is released, so both can be resident briefly. Alignment
-copies rows through an additional temporary buffer capped at approximately 64
-MiB. If the study set is too large, its samples can be split into smaller
-batches. Then FRAPOSA can be run on each batch sequentially or (embarrassingly) parallelly. This can be done by either
+insertion, alignment allocates a reference-sized matrix of the same dtype
+before the original study matrix is released, so both can be resident briefly.
+Alignment copies rows through an additional temporary buffer capped at
+approximately 64 MiB. If the study set is too large, its samples can be split
+into smaller batches. Then FRAPOSA can be run on each batch sequentially or (embarrassingly) parallelly. This can be done by either
 (1) only reading a subset of samples from the study `stupref.{bed,bim,fam}` files, or (2) splitting the inputs. 
 
 ### 1. Reading a subset of samples
@@ -150,14 +154,24 @@ Use explicit formats when a prefix has both file types:
 fraposa --ref-format pgen --stu-format pgen \
   --stu_filepref stupref refpref
 ```
+To use PGEN dosages for OADP study projection, opt in explicitly:
+```
+fraposa --stu-dosage --stu-format pgen \
+  --stu_filepref stupref_pgen refpref
+```
+Dosage mode uses each stored dosage as a REF-allele count and falls back to the
+hard call for values without a stored dosage. Missing both remains missing and
+is mean-imputed during projection. BED study inputs and non-OADP methods are not
+supported with `--stu-dosage`.
+
 Study projection uses memory-bounded temporary floating-point blocks. The
 default working-memory target is 64 MiB and can be adjusted when a worker has
 more or less memory available:
 ```
 fraposa --projection-memory-mb 64 --stu_filepref stupref refpref
 ```
-This option does not bound the resident `int8` genotype matrix described above;
-it controls only the additional temporary block used during projection.
+This option does not bound the resident genotype or dosage matrix described
+above; it controls only the additional temporary block used during projection.
 This will produce `refpref.pcs`, which contains the IIDs and reference PC scores, and `stupref.pcs`, which contains 
 the IIDs and the study PC scores. Some intermediate files (`*.dat`) are produced to reduce the computation time for 
 projections (e.g. in paraellel) and checking that the variants match. The full set of options for the script are:
@@ -166,7 +180,8 @@ $ fraposa -h
 usage: fraposa [-h] [--stu_filepref STU_FILEPREF]
                [--ref-format {auto,bed,pgen}]
                [--stu-format {auto,bed,pgen}]
-               [--stu_filt_iid STU_FILT_IID] [--method METHOD]
+               [--stu-dosage] [--stu_filt_iid STU_FILT_IID]
+               [--method METHOD]
                [--dim_ref DIM_REF] [--dim_stu DIM_STU]
                [--dim_online DIM_ONLINE] [--dim_rand DIM_RAND]
                [--dim_spikes DIM_SPIKES]
@@ -185,6 +200,9 @@ options:
                         Reference genotype format. Default: auto.
   --stu-format {auto,bed,pgen}
                         Study genotype format. Default: auto.
+  --stu-dosage          Use PGEN dosages for OADP study projection, falling
+                        back to hard calls when dosages are absent. Default:
+                        disabled.
   --stu_filt_iid STU_FILT_IID
                         Tab-delimited file with FID and IID columns to extract
                         from the study file
@@ -199,7 +217,7 @@ options:
   --dim_spikes_max DIM_SPIKES_MAX
                         The maximal number of PCs to adjust for shrinkage. Only needed for the ap method. This argument will be ignored if dim_spikes is set. Default is 4*dim_ref.
   --projection-memory-mb PROJECTION_MEMORY_MB
-                        Working-memory target for temporary floating-point study projection blocks in MiB; this does not include the resident int8 genotype matrix. Default: 64.
+                        Working-memory target for temporary floating-point study projection blocks in MiB; this does not include the resident study genotype or dosage matrix. Default: 64.
   --out OUT             Prefix of output file(s). Default is stu_filepref
 
 ```

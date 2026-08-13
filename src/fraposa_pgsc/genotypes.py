@@ -304,17 +304,30 @@ def _sample_subset(
 def read_genotypes(
     file_prefix: str | os.PathLike[str],
     file_format: GenotypeFormat = "auto",
-    dtype: np.dtype | type = np.int8,
+    dtype: np.dtype | type | None = None,
     filt_iid: Collection[tuple[str, str]] | None = None,
+    dosage: bool = False,
 ) -> tuple[np.ndarray, pd.DataFrame, pd.DataFrame]:
     """Read a PLINK BED or PGEN fileset into FRAPOSA's variant-major matrix.
 
     FRAPOSA historically models the BIM A2 allele count. Pgenlib calls this
     allele 0 (REF), while its default reader output is allele 1 (ALT). Reading
-    ``allele_idx=0`` therefore preserves existing BED numerics. Missing calls
-    are translated from pgenlib's -9 sentinel to FRAPOSA's sentinel value 3.
+    ``allele_idx=0`` therefore preserves existing BED numerics. In dosage
+    mode, PGEN dosages are preferred and pgenlib falls back to hard calls when
+    a dosage is absent. Missing values are translated from pgenlib's -9
+    sentinel to FRAPOSA's sentinel value 3.
     """
     files = detect_genotype_files(file_prefix, file_format)
+    if dosage and files.file_format != "pgen":
+        raise ValueError("Dosage reading requires a PGEN fileset")
+
+    if dtype is None:
+        output_dtype = np.dtype(np.float32 if dosage else np.int8)
+    else:
+        output_dtype = np.dtype(dtype)
+    if dosage and not np.issubdtype(output_dtype, np.floating):
+        raise ValueError("Dosage reading requires a floating-point dtype")
+
     variants, samples = _read_metadata(files)
     selected_samples, sample_indexes = _sample_subset(samples, filt_iid)
 
@@ -342,15 +355,25 @@ def read_genotypes(
         if sample_indexes is not None:
             reader.change_sample_subset(sample_indexes)
 
-        output = np.empty((variant_count, sample_count), dtype=dtype)
-        read_directly = output.dtype == np.dtype(np.int8)
+        output = np.empty(
+            (variant_count, sample_count), dtype=output_dtype
+        )
+        reader_dtype = np.dtype(np.float32 if dosage else np.int8)
+        read_directly = output.dtype == reader_dtype
         for start in range(0, variant_count, _READ_BLOCK_SIZE):
             end = min(start + _READ_BLOCK_SIZE, variant_count)
             if read_directly:
                 block = output[start:end, :]
             else:
-                block = np.empty((end - start, sample_count), dtype=np.int8)
-            reader.read_range(start, end, block, allele_idx=0)
+                block = np.empty(
+                    (end - start, sample_count), dtype=reader_dtype
+                )
+            if dosage:
+                reader.read_dosages_range(
+                    start, end, block, allele_idx=0
+                )
+            else:
+                reader.read_range(start, end, block, allele_idx=0)
             block[block == -9] = 3
             if not read_directly:
                 output[start:end, :] = block

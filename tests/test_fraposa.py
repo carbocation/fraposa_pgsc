@@ -101,6 +101,22 @@ def test_fraposa(ref_data, filt_id, args):
     assert _output_exists(ref_data), "Missing output files"
 
 
+def test_cli_enables_study_dosages():
+    args = [
+        "fraposa",
+        "--stu_filepref",
+        "study",
+        "--stu-dosage",
+        "reference",
+    ]
+    with patch("sys.argv", args), patch(
+        "fraposa_pgsc.fraposa_runner.fp.pca"
+    ) as pca_mock:
+        main()
+
+    assert pca_mock.call_args.kwargs["stu_dosage"] is True
+
+
 def _fraposa_finished(ref_data, stu_prefix="example_comm"):
     fn = ref_data / f"{stu_prefix}.log"
     with open(fn, 'r') as f:
@@ -341,6 +357,26 @@ def test_missing_reference_variants_are_filled_and_standardized_to_zero():
     std = np.array([[0.5], [0.25], [0.75], [1.0]])
     standardize(standardized, mean, std)
     np.testing.assert_array_equal(standardized[[1, 3], :], 0)
+
+
+def test_dosage_alignment_reorders_and_fills_absent_variants():
+    reference = ["1:1:A:C", "1:2:G:T", "1:3:C:G", "1:4:T:A"]
+    study = ["1:3:C:G", "1:1:A:C", "1:99:A:G"]
+    study_dosages = np.array(
+        [[0.25, 1.75], [1.2, 0.4], [0.8, 1.1]], dtype=np.float32
+    )
+
+    compared = compare_variants(reference, study)
+    aligned = align_study_genotypes(study_dosages, compared)
+
+    assert aligned.dtype == np.float32
+    np.testing.assert_array_equal(
+        aligned,
+        np.array(
+            [[1.2, 0.4], [3.0, 3.0], [0.25, 1.75], [3.0, 3.0]],
+            dtype=np.float32,
+        ),
+    )
 
 
 def test_cached_reference_pcs_exclude_sample_ids(tmp_path):

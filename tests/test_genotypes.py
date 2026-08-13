@@ -7,7 +7,7 @@ import pgenlib
 import pytest
 import zstandard
 
-from fraposa_pgsc.fraposa import pca
+from fraposa_pgsc.fraposa import _load_mnsd, _load_pcs_ref, pca, pca_stu
 from fraposa_pgsc.genotypes import detect_genotype_files, read_genotypes
 
 
@@ -93,10 +93,27 @@ def _write_fileset(
     variants: list[tuple] = VARIANTS,
     samples: list[tuple[str, str]] = SAMPLES,
     compressed_pvar: bool = False,
+    dosages: np.ndarray | None = None,
 ) -> None:
     _write_metadata(prefix, file_format, variants, samples, compressed_pvar)
     if file_format == "bed":
+        if dosages is not None:
+            raise ValueError("BED test files cannot store dosages")
         _write_bed(Path(f"{prefix}.bed"), genotypes)
+        return
+
+    if dosages is not None:
+        alt_dosages = np.where(dosages == 3, -9, 2 - dosages).astype(
+            np.float32
+        )
+        with pgenlib.PgenWriter(
+            os.fsencode(f"{prefix}.pgen"),
+            len(samples),
+            variant_ct=len(variants),
+            nonref_flags=False,
+            dosage_present=True,
+        ) as writer:
+            writer.append_dosages_batch(alt_dosages)
         return
 
     alt_counts = np.where(genotypes == 3, -9, 2 - genotypes).astype(np.int8)
@@ -129,6 +146,58 @@ def test_bed_and_pgen_read_identically(paired_filesets):
     pd.testing.assert_frame_equal(
         fam[["fid", "iid"]], psam[["fid", "iid"]], check_dtype=False
     )
+
+
+def test_pgen_dosages_preserve_ref_counts_missing_and_sample_order(tmp_path):
+    prefix = tmp_path / "dosages"
+    dosages = np.array(
+        [
+            [0.0, 0.3333, 1.2345, 3.0],
+            [2.0, 1.75, 1.0, 0.49],
+            [0.125, 1.5, 1.875, 0.625],
+            [1.1, 0.0, 2.0, 0.9],
+        ],
+        dtype=np.float32,
+    )
+    _write_fileset(prefix, "pgen", dosages=dosages)
+
+    observed, _variants, samples = read_genotypes(prefix, dosage=True)
+
+    assert observed.dtype == np.float32
+    assert list(zip(samples["fid"], samples["iid"])) == SAMPLES
+    np.testing.assert_allclose(observed, dosages, atol=1 / 16384)
+    assert observed[0, 3] == 3.0
+
+    selected, _variants, selected_samples = read_genotypes(
+        prefix,
+        dosage=True,
+        filt_iid={("F1", "I3"), ("F1", "I1")},
+    )
+    assert list(zip(selected_samples["fid"], selected_samples["iid"])) == [
+        ("F1", "I1"),
+        ("F1", "I3"),
+    ]
+    np.testing.assert_allclose(selected, dosages[:, [0, 2]], atol=1 / 16384)
+
+
+def test_pgen_dosage_mode_falls_back_to_hard_calls(paired_filesets):
+    _bed_prefix, pgen_prefix = paired_filesets
+
+    observed, _variants, _samples = read_genotypes(
+        pgen_prefix, dosage=True
+    )
+
+    assert observed.dtype == np.float32
+    np.testing.assert_array_equal(observed, GENOTYPES.astype(np.float32))
+
+
+def test_dosage_mode_rejects_bed_and_nonfloating_dtype(paired_filesets):
+    bed_prefix, pgen_prefix = paired_filesets
+
+    with pytest.raises(ValueError, match="requires a PGEN fileset"):
+        read_genotypes(bed_prefix, dosage=True)
+    with pytest.raises(ValueError, match="floating-point dtype"):
+        read_genotypes(pgen_prefix, dosage=True, dtype=np.int8)
 
 
 @pytest.mark.parametrize("file_format", ["bed", "pgen"])
@@ -317,6 +386,121 @@ def test_oadp_is_numerically_equivalent_for_bed_and_pgen(tmp_path):
     np.testing.assert_allclose(
         bed_stu_pcs, _align_pc_signs(bed_stu_pcs, pgen_stu_pcs), atol=1e-4
     )
+
+
+def test_oadp_study_projection_uses_pgen_dosages(tmp_path):
+    rng = np.random.default_rng(20260813)
+    ref_genotypes = rng.integers(0, 3, size=(24, 12), dtype=np.int8)
+    study_dosages = rng.integers(
+        0, 3, size=(24, 5), dtype=np.int8
+    ).astype(np.float32)
+    study_dosages[0, 0] = 0.35
+    study_dosages[1, 1] = 1.72
+    study_dosages[2, 2] = 0.86
+    study_dosages[3, 3] = 1.31
+    study_dosages[4, 4] = 0.58
+    study_dosages[5, 0] = 3.0
+    variants = [
+        (1, f"rs{index}", 0, 1000 + index, "C", "A")
+        for index in range(24)
+    ]
+    ref_samples = [("REF", f"R{index}") for index in range(12)]
+    study_samples = [("STU", f"S{index}") for index in range(5)]
+    ref_prefix = tmp_path / "reference"
+    study_prefix = tmp_path / "study"
+    dosage_output = tmp_path / "dosage_projection"
+    hardcall_output = tmp_path / "hardcall_projection"
+    _write_fileset(
+        ref_prefix,
+        "pgen",
+        ref_genotypes,
+        variants=variants,
+        samples=ref_samples,
+    )
+    _write_fileset(
+        study_prefix,
+        "pgen",
+        variants=variants,
+        samples=study_samples,
+        dosages=study_dosages,
+    )
+    common = {
+        "method": "oadp",
+        "dim_ref": 2,
+        "dim_stu": 4,
+        "dim_online": 6,
+        "dim_rand": 12,
+        "ref_format": "pgen",
+        "stu_format": "pgen",
+    }
+    pca(
+        str(ref_prefix),
+        out_filepref=str(tmp_path / "reference_build"),
+        **common,
+    )
+    pca(
+        str(ref_prefix),
+        str(study_prefix),
+        out_filepref=str(dosage_output),
+        stu_dosage=True,
+        **common,
+    )
+    pca(
+        str(ref_prefix),
+        str(study_prefix),
+        out_filepref=str(hardcall_output),
+        **common,
+    )
+
+    decoded, _variants, _samples = read_genotypes(
+        study_prefix, file_format="pgen", dosage=True
+    )
+    X_mean, X_std = _load_mnsd(str(ref_prefix))
+    s = np.loadtxt(f"{ref_prefix}_s.dat")[:6]
+    U = np.loadtxt(f"{ref_prefix}_U.dat")[:, :6]
+    V = np.loadtxt(f"{ref_prefix}_V.dat")[:, :6]
+    expected = pca_stu(
+        decoded,
+        X_mean,
+        X_std,
+        "oadp",
+        U=U,
+        s=s,
+        V=V,
+        pcs_ref=_load_pcs_ref(str(ref_prefix))[:, :2],
+        dim_ref=2,
+        dim_stu=4,
+        dim_online=6,
+    )
+    observed = pd.read_csv(
+        f"{dosage_output}.pcs", sep="\t"
+    ).iloc[:, 2:].to_numpy()
+    hardcall = pd.read_csv(
+        f"{hardcall_output}.pcs", sep="\t"
+    ).iloc[:, 2:].to_numpy()
+
+    np.testing.assert_allclose(observed, expected, atol=5.1e-5)
+    assert not np.allclose(observed, hardcall, atol=1e-4)
+    assert "PGEN dosages with hard-call fallback" in Path(
+        f"{dosage_output}.log"
+    ).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("stu_filepref", "method", "message"),
+    [
+        (None, "oadp", "requires a study dataset"),
+        ("unused-study", "sp", "only supported with method='oadp'"),
+    ],
+)
+def test_pca_rejects_invalid_dosage_scope(stu_filepref, method, message):
+    with pytest.raises(ValueError, match=message):
+        pca(
+            "unused-reference",
+            stu_filepref=stu_filepref,
+            method=method,
+            stu_dosage=True,
+        )
 
 
 @pytest.mark.parametrize("file_format", ["bed", "pgen"])
